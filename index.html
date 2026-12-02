@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Pinch the Fabric — Quest 3</title>
+  <script src="https://aframe.io/releases/1.7.1/aframe.min.js"></script>
+  <script src="quest-hands.js"></script>
+  <script>
+    /* =========================================================
+       PINCH THE FABRIC
+       A piece of fabric hangs from a clothing rail in an empty room.
+       - Pinch the fabric anywhere and move your hand: up, down, sideways.
+         It folds, stretches and swings like real cloth.
+       - Pinch with BOTH hands to stretch it out between them.
+       - Open your fingers: it falls and swings back.
+       - Touch it without pinching: your finger pushes it.
+       - Left stick: walk. Right stick: turn.
+       On a computer: drag the fabric with the mouse.
+       ========================================================= */
+
+    // THE ROOM, made with three.js
+    AFRAME.registerComponent('studio-room', {
+      init: function () {
+        const room = new THREE.Group();
+        const W = 6, D = 6, H = 3.2;
+
+        // Floor: light wood boards
+        const boards = document.createElement('canvas');
+        boards.width = 512; boards.height = 512;
+        const b = boards.getContext('2d');
+        for (let i = 0; i < 8; i++) {
+          b.fillStyle = ['#C9A57A', '#C29C70', '#CDAA80', '#BF9A6E'][i % 4];
+          b.fillRect(0, i * 64, 512, 64);
+          b.fillStyle = 'rgba(80, 50, 20, 0.35)';
+          b.fillRect(0, i * 64, 512, 2);                  // the gap between boards
+          b.fillRect((i * 197) % 512, i * 64, 2, 64);     // where two boards meet
+        }
+        const woodTexture = new THREE.CanvasTexture(boards);
+        woodTexture.colorSpace = THREE.SRGBColorSpace;
+        woodTexture.wrapS = woodTexture.wrapT = THREE.RepeatWrapping;
+        woodTexture.repeat.set(3, 3);
+        const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D),
+          new THREE.MeshStandardMaterial({ map: woodTexture, roughness: 0.7 }));
+        floor.rotation.x = -Math.PI / 2;
+        floor.receiveShadow = true;
+        room.add(floor);
+
+        // Walls and ceiling: warm plaster
+        const plaster = new THREE.MeshStandardMaterial({ color: '#EFE8DD', roughness: 0.95 });
+        const wall = (w, h, x, y, z, turn) => {
+          const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), plaster);
+          m.position.set(x, y, z); m.rotation.y = turn;
+          m.receiveShadow = true;
+          room.add(m);
+        };
+        wall(W, H, 0, H / 2, -D / 2, 0);
+        wall(W, H, 0, H / 2, D / 2, Math.PI);
+        wall(D, H, -W / 2, H / 2, 0, Math.PI / 2);
+        wall(D, H, W / 2, H / 2, 0, -Math.PI / 2);
+        const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(W, D),
+          new THREE.MeshStandardMaterial({ color: '#EFE8DD', emissive: '#8F877C', roughness: 1 }));
+        ceiling.rotation.x = Math.PI / 2; ceiling.position.y = H;
+        room.add(ceiling);
+
+        // Light: soft sky light + one warm lamp that makes shadows
+        room.add(new THREE.HemisphereLight('#FFF6EA', '#CDBBA6', 1.2));
+        const sun = new THREE.DirectionalLight('#FFE9CC', 2.2);
+        sun.position.set(1.5, 3, 2);
+        sun.target.position.set(0, 1, -0.5);
+        sun.castShadow = true;
+        sun.shadow.mapSize.set(1024, 1024);
+        sun.shadow.camera.left = sun.shadow.camera.bottom = -2;
+        sun.shadow.camera.right = sun.shadow.camera.top = 2;
+        sun.shadow.bias = -0.0005;
+        room.add(sun, sun.target);
+
+        this.el.sceneEl.renderer.shadowMap.enabled = true;
+        this.el.sceneEl.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.el.setObject3D('mesh', room);
+      }
+    });
+
+    // THE CLOTHING RAIL: one metal bar on two stands
+    const RAIL = { y: 1.9, z: -0.55, width: 1.6, radius: 0.015 };
+
+    AFRAME.registerComponent('clothing-rail', {
+      init: function () {
+        const metal = new THREE.MeshStandardMaterial({ color: '#B8B8B8', metalness: 0.9, roughness: 0.3 });
+        const rail = new THREE.Group();
+        const bar = new THREE.Mesh(new THREE.CylinderGeometry(RAIL.radius, RAIL.radius, RAIL.width, 16), metal);
+        bar.rotation.z = Math.PI / 2;
+        bar.position.set(0, RAIL.y, RAIL.z);
+        rail.add(bar);
+        [-1, 1].forEach((side) => {
+          const x = side * RAIL.width / 2;
+          const post = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, RAIL.y, 12), metal);
+          post.position.set(x, RAIL.y / 2, RAIL.z);
+          const foot = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.5), metal);
+          foot.position.set(x, 0.015, RAIL.z);
+          rail.add(post, foot);
+        });
+        rail.traverse((part) => { part.castShadow = true; });
+        this.el.setObject3D('mesh', rail);
+      }
+    });
+
+    // THE FABRIC
+    // It is a grid of points joined by invisible strings.
+    // Every frame: gravity pulls the points down, then the strings pull
+    // them back to the right distance. Do that many times = cloth.
+    AFRAME.registerComponent('fabric', {
+      schema: {
+        width:     { default: 1.2 },        // meters
+        length:    { default: 1.5 },        // meters
+        color:     { default: '#8E2F45' },  // main color
+        stripe:    { default: '#E8C27A' },  // stripe color
+        stiffness: { default: 12 },         // more = stiffer, less = stretchier
+        wind:      { default: 0.4 },        // a soft breeze, 0 = still air
+        rings:     { default: 7 }           // how many rings hold it on the rail
+      },
+
+      init: function () {
+        const d = this.data;
+        const cols = 26, rows = 32;                  // points across and down
+        this.cols = cols; this.rows = rows;
+        const n = (cols + 1) * (rows + 1);
+        this.pos  = new Float32Array(n * 3);         // where each point is
+        this.prev = new Float32Array(n * 3);         // where it was a moment ago
+        this.pinned = [];                            // points held by a ring
+
+        // Start: hanging straight down from the rail
+        for (let r = 0; r <= rows; r++) {
+          for (let c = 0; c <= cols; c++) {
+            const i = (r * (cols + 1) + c) * 3;
+            this.pos[i]     = (c / cols - 0.5) * d.width;
+            this.pos[i + 1] = RAIL.y - 0.05 - (r / rows) * d.length;
+            this.pos[i + 2] = RAIL.z + 0.03 * Math.sin(c * 0.9);   // a little wavy
+          }
+        }
+        this.prev.set(this.pos);
+        for (let k = 0; k < d.rings; k++) {
+          const c = Math.round(k * cols / (d.rings - 1));
+          this.pinned.push({ i: c, x: this.pos[c * 3], y: RAIL.y - 0.035, z: RAIL.z });
+        }
+
+        // The invisible strings: across, down, diagonal, and "skip one" (for folds)
+        const links = [];
+        const id = (r, c) => r * (cols + 1) + c;
+        for (let r = 0; r <= rows; r++) {
+          for (let c = 0; c <= cols; c++) {
+            if (c < cols) links.push(id(r, c), id(r, c + 1));
+            if (r < rows) links.push(id(r, c), id(r + 1, c));
+            if (c < cols && r < rows) links.push(id(r, c), id(r + 1, c + 1), id(r, c + 1), id(r + 1, c));
+            if (c < cols - 1) links.push(id(r, c), id(r, c + 2));
+            if (r < rows - 1) links.push(id(r, c), id(r + 2, c));
+          }
+        }
+        this.links = new Uint16Array(links);
+        this.rest = new Float32Array(links.length / 2);
+        for (let k = 0; k < this.rest.length; k++) {
+          this.rest[k] = this.distance(this.links[k * 2], this.links[k * 2 + 1]);
+        }
+
+        // The cloth you see: a grid that follows the points
+        const geometry = new THREE.PlaneGeometry(1, 1, cols, rows);
+        geometry.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
+        this.geometry = geometry;
+        this.mesh = new THREE.Mesh(geometry, this.makeMaterial());
+        this.mesh.castShadow = true;
+        this.mesh.receiveShadow = true;
+        this.mesh.frustumCulled = false;
+        this.el.setObject3D('mesh', this.mesh);
+
+        // Who is holding which point
+        this.held = { left: null, right: null, mouse: null };
+        this.mouseTarget = new THREE.Vector3();
+        this.time = 0; this.leftover = 0;
+        this.listen();
+        this.makeRustle();
+      },
+
+      // Woven stripes drawn with code, with a tiny weave texture for the sheen
+      makeMaterial: function () {
+        const d = this.data;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 512;
+        const g = canvas.getContext('2d');
+        g.fillStyle = d.color; g.fillRect(0, 0, 512, 512);
+        for (let x = 0; x < 512; x += 64) {
+          g.fillStyle = d.stripe; g.fillRect(x + 8, 0, 6, 512);
+          g.fillStyle = 'rgba(255,255,255,0.15)'; g.fillRect(x + 22, 0, 2, 512);
+        }
+        for (let y = 0; y < 512; y += 2) {        // threads going across
+          g.fillStyle = y % 4 ? 'rgba(0,0,0,0.07)' : 'rgba(255,255,255,0.05)';
+          g.fillRect(0, y, 512, 1);
+        }
+        const map = new THREE.CanvasTexture(canvas);
+        map.colorSpace = THREE.SRGBColorSpace;
+        map.anisotropy = 4;
+        return new THREE.MeshPhysicalMaterial({
+          map: map, side: THREE.DoubleSide,
+          roughness: 0.8,
+          sheen: 1, sheenRoughness: 0.45, sheenColor: new THREE.Color(d.stripe)
+        });
+      },
+
+      distance: function (a, b) {
+        const p = this.pos;
+        return Math.hypot(p[a*3] - p[b*3], p[a*3+1] - p[b*3+1], p[a*3+2] - p[b*3+2]);
+      },
+
+      nearestPoint: function (target, maxDistance) {
+        let best = null, bestD = maxDistance;
+        for (let i = 0; i < this.pos.length / 3; i++) {
+          const d = Math.hypot(this.pos[i*3] - target.x, this.pos[i*3+1] - target.y, this.pos[i*3+2] - target.z);
+          if (d < bestD) { bestD = d; best = i; }
+        }
+        return best;
+      },
+
+      listen: function () {
+        const scene = this.el.sceneEl;
+        // Pinch near the fabric = hold the closest point
+        scene.addEventListener('pinchstart', (e) => {
+          const h = QuestHands[e.detail.hand];
+          if (!h.tracked) return;
+          this.held[e.detail.hand] = this.nearestPoint(h.tip, 0.08);
+          this.wakeSound();
+        });
+        scene.addEventListener('pinchend', (e) => { this.held[e.detail.hand] = null; });
+
+        // Computer: drag with the mouse
+        const canvas = scene.canvas, ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+        const aim = (e) => {
+          const r = canvas.getBoundingClientRect();
+          mouse.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+          ray.setFromCamera(mouse, scene.camera);
+        };
+        canvas.addEventListener('mousedown', (e) => {
+          if (scene.is('vr-mode')) return;
+          aim(e);
+          this.geometry.computeBoundingSphere();         // the cloth has moved since last time
+          const hit = ray.intersectObject(this.mesh)[0];
+          if (!hit) return;
+          this.held.mouse = this.nearestPoint(hit.point, 0.2);
+          this.dragDepth = hit.distance;
+          this.mouseTarget.copy(hit.point);
+          scene.camera.el.setAttribute('look-controls', 'enabled', false);   // don't turn while dragging
+          this.wakeSound();
+        });
+        canvas.addEventListener('mousemove', (e) => {
+          if (this.held.mouse === null) return;
+          aim(e);
+          ray.ray.at(this.dragDepth, this.mouseTarget);
+        });
+        window.addEventListener('mouseup', () => {
+          if (this.held.mouse === null) return;
+          this.held.mouse = null;
+          scene.camera.el.setAttribute('look-controls', 'enabled', true);
+        });
+      },
+
+      // Fabric sound: soft noise, louder when the cloth moves faster
+      makeRustle: function () {
+        const ctx = THREE.AudioContext.getContext();
+        const noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+        const data = noise.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+        this.noise = noise;
+        this.filter = ctx.createBiquadFilter();
+        this.filter.type = 'bandpass'; this.filter.frequency.value = 2500; this.filter.Q.value = 0.7;
+        this.volume = ctx.createGain(); this.volume.gain.value = 0;
+        this.filter.connect(this.volume).connect(ctx.destination);
+      },
+      wakeSound: function () {
+        const ctx = THREE.AudioContext.getContext();
+        ctx.resume();
+        if (this.soundOn) return;
+        this.soundOn = true;
+        const src = ctx.createBufferSource();
+        src.buffer = this.noise; src.loop = true;
+        src.connect(this.filter); src.start();
+      },
+
+      tick: function (time, delta) {
+        if (!delta) return;
+        // Run the cloth in small, equal steps (smoother and steadier)
+        const STEP = 1 / 90;
+        this.leftover = Math.min(this.leftover + delta / 1000, STEP * 4);
+        let moved = 0;
+        while (this.leftover >= STEP) {
+          moved += this.step(STEP);
+          this.leftover -= STEP;
+        }
+        this.geometry.attributes.position.needsUpdate = true;
+        this.geometry.computeVertexNormals();
+
+        // Sound follows how fast the cloth moves
+        if (this.soundOn) {
+          const loud = Math.min(moved * 0.6, 0.35);
+          this.volume.gain.setTargetAtTime(loud, THREE.AudioContext.getContext().currentTime, 0.05);
+          this.filter.frequency.value = 1800 + loud * 6000;
+        }
+      },
+
+      step: function (dt) {
+        const p = this.pos, q = this.prev, d = this.data;
+        const count = p.length / 3;
+        this.time += dt;
+        const breeze = d.wind * (0.6 + 0.4 * Math.sin(this.time * 0.7)) * Math.sin(this.time * 1.9);
+        let motion = 0;
+
+        // 1. Move every point: keep its speed (a bit less: air slows it), add gravity and breeze
+        for (let i = 0; i < count; i++) {
+          const x = i * 3;
+          for (let k = 0; k < 3; k++) {
+            const speed = (p[x + k] - q[x + k]) * 0.99;
+            q[x + k] = p[x + k];
+            p[x + k] += speed;
+            motion += Math.abs(speed);
+          }
+          p[x + 1] -= 9.8 * dt * dt;
+          p[x + 2] += breeze * dt * dt * (0.5 + (i % 7) / 7);
+        }
+
+        // 2. Pull the strings back to their length, many times
+        const L = this.links, rest = this.rest;
+        for (let it = 0; it < d.stiffness; it++) {
+          for (let k = 0; k < rest.length; k++) {
+            const a = L[k * 2] * 3, b = L[k * 2 + 1] * 3;
+            const dx = p[b] - p[a], dy = p[b+1] - p[a+1], dz = p[b+2] - p[a+2];
+            const len = Math.sqrt(dx*dx + dy*dy + dz*dz) || 1e-6;
+            const fix = (len - rest[k]) / len * 0.5;
+            p[a] += dx * fix; p[a+1] += dy * fix; p[a+2] += dz * fix;
+            p[b] -= dx * fix; p[b+1] -= dy * fix; p[b+2] -= dz * fix;
+          }
+          this.holdPoints();
+        }
+
+        // 3. Don't go through the floor, the rail, or your fingers
+        for (let i = 0; i < count; i++) {
+          const x = i * 3;
+          if (p[x + 1] < 0.005) {                       // floor: stop and slide a little
+            p[x + 1] = 0.005;
+            q[x] = p[x] - (p[x] - q[x]) * 0.5;
+            q[x + 2] = p[x + 2] - (p[x + 2] - q[x + 2]) * 0.5;
+          }
+          if (Math.abs(p[x]) < RAIL.width / 2) {        // the rail bar
+            const dy = p[x + 1] - RAIL.y, dz = p[x + 2] - RAIL.z;
+            const dist = Math.hypot(dy, dz), min = RAIL.radius + 0.01;
+            if (dist < min && dist > 0) { p[x + 1] = RAIL.y + dy / dist * min; p[x + 2] = RAIL.z + dz / dist * min; }
+          }
+          ['left', 'right'].forEach((side) => {          // a finger that isn't pinching pushes
+            const h = QuestHands[side];
+            if (!h.tracked || h.pinching) return;
+            const dx = p[x] - h.tip.x, dy = p[x + 1] - h.tip.y, dz = p[x + 2] - h.tip.z;
+            const dist = Math.hypot(dx, dy, dz), min = 0.04;
+            if (dist < min && dist > 0) { p[x] = h.tip.x + dx / dist * min; p[x + 1] = h.tip.y + dy / dist * min; p[x + 2] = h.tip.z + dz / dist * min; }
+          });
+        }
+        return motion / count / dt;
+      },
+
+      // Points held by rings, your hands or the mouse go exactly there
+      holdPoints: function () {
+        const p = this.pos;
+        this.pinned.forEach((ring) => { p[ring.i*3] = ring.x; p[ring.i*3+1] = ring.y; p[ring.i*3+2] = ring.z; });
+        ['left', 'right'].forEach((side) => {
+          const i = this.held[side];
+          if (i === null) return;
+          const t = QuestHands[side].tip;
+          p[i*3] = t.x; p[i*3+1] = t.y; p[i*3+2] = t.z;
+        });
+        if (this.held.mouse !== null) {
+          const i = this.held.mouse, t = this.mouseTarget;
+          p[i*3] = t.x; p[i*3+1] = t.y; p[i*3+2] = t.z;
+        }
+      }
+    });
+
+    // WALK WITH THE JOYSTICK
+    AFRAME.registerComponent('stick-walk', {
+      schema: { speed: { default: 1.5 } },   // meters per second
+      init: function () {
+        this.forward = new THREE.Vector3();
+        this.side = new THREE.Vector3();
+        this.head = new THREE.Vector3();
+        this.up = new THREE.Vector3(0, 1, 0);
+        this.canTurn = true;
+      },
+      tick: function (time, delta) {
+        const scene = this.el.sceneEl, session = scene.xrSession;
+        if (!scene.is('vr-mode') || !session || !delta) return;
+        const rig = this.el.object3D, camera = scene.camera;
+        for (const source of session.inputSources) {
+          const axes = source.gamepad ? source.gamepad.axes : [];
+          const x = axes[2] || 0, y = axes[3] || 0;   // thumbstick
+          // Left stick: walk in the direction you are looking
+          if (source.handedness === 'left' && Math.hypot(x, y) > 0.15) {
+            camera.getWorldDirection(this.forward);
+            this.forward.y = 0;
+            this.forward.normalize();
+            this.side.crossVectors(this.forward, this.up);
+            const step = this.data.speed * delta / 1000;
+            rig.position.addScaledVector(this.forward, -y * step);
+            rig.position.addScaledVector(this.side, x * step);
+          }
+          // Right stick: snap turn 45 degrees, around your head
+          if (source.handedness === 'right') {
+            if (Math.abs(x) > 0.7 && this.canTurn) {
+              this.canTurn = false;
+              const angle = (x > 0 ? -1 : 1) * Math.PI / 4;
+              this.head.setFromMatrixPosition(camera.matrixWorld);
+              rig.position.sub(this.head).applyAxisAngle(this.up, angle).add(this.head);
+              rig.rotation.y += angle;
+            }
+            if (Math.abs(x) < 0.3) this.canTurn = true;
+          }
+        }
+      }
+    });
+  </script>
+</head>
+<body>
+  <a-scene quest-hands webxr="optionalFeatures: hand-tracking"
+           light="defaultLightsEnabled: false" background="color: #EFE8DD">
+
+    <!-- The empty room and the rail, made with three.js -->
+    <a-entity studio-room></a-entity>
+    <a-entity clothing-rail></a-entity>
+
+    <!-- The fabric. Try: color, stripe, stiffness, wind, rings -->
+    <a-entity fabric="color: #8E2F45; stripe: #E8C27A; stiffness: 12; wind: 0.4; rings: 7"></a-entity>
+
+    <!-- A short hint on the back wall -->
+    <a-text value="PINCH THE FABRIC AND MOVE YOUR HAND" position="0 2.55 -2.98"
+            align="center" width="3" color="#6B5B4B"></a-text>
+
+    <!-- You: camera and hands. The fabric is right in front of you -->
+    <a-entity id="rig" stick-walk position="0 0 0.1">
+      <a-entity camera look-controls wasd-controls position="0 1.6 0"></a-entity>
+      <a-entity hand-tracking-controls="hand: left"></a-entity>
+      <a-entity hand-tracking-controls="hand: right"></a-entity>
+      <a-entity hand-controls="hand: left"></a-entity>
+      <a-entity hand-controls="hand: right"></a-entity>
+    </a-entity>
+
+  </a-scene>
+</body>
+</html>
